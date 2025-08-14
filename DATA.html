@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Dashboard เปรียบเทียบการใช้พลังงาน (Live Data)</title>
+    
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@400;500;700&display=swap" rel="stylesheet">
+
+    <style>
+        body { font-family: 'Sarabun', sans-serif; background-color: #f8fafc; }
+        .btn-toggle { transition: all 0.3s ease; border: 1px solid #e5e7eb; }
+        .btn-toggle.active { background-color: #2563eb; color: white; border-color: #2563eb; box-shadow: inset 0 2px 4px 0 rgba(0,0,0,0.1); }
+        .loader { border: 4px solid #f3f3f3; border-top: 4px solid #2563eb; border-radius: 50%; width: 40px; height: 40px; animation: spin 1s linear infinite; }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+    </style>
+</head>
+<body class="antialiased">
+
+    <div class="container mx-auto p-4 md:p-8 max-w-6xl">
+        <header class="text-center mb-10">
+            <h1 class="text-3xl md:text-4xl font-bold text-gray-800">วิเคราะห์แนวโน้มการใช้พลังงานรายเดือน</h1>
+            <p id="data-status" class="text-lg text-gray-600 mt-2">ข้อมูลล่าสุดจากไฟล์ข้อมูลกลาง</p>
+        </header>
+
+        <div class="bg-white p-6 rounded-xl shadow-lg">
+            <!-- Loading and Error States -->
+            <div id="loading-state" class="flex flex-col items-center justify-center min-h-[400px]">
+                <div class="loader"></div>
+                <p class="mt-4 text-gray-600">กำลังดึงข้อมูลล่าสุด...</p>
+            </div>
+            <div id="error-state" class="hidden text-center min-h-[400px] flex-col justify-center items-center">
+                <p class="text-xl font-bold text-red-600">เกิดข้อผิดพลาด!</p>
+                <p class="text-gray-700 mt-2">ไม่สามารถโหลดข้อมูลได้ กรุณาตรวจสอบลิงก์ในตัวแปร `dataSourceUrl`</p>
+            </div>
+
+            <!-- Dashboard Content (hidden by default) -->
+            <div id="dashboard-content" class="hidden">
+                <div id="chart-selector" class="flex flex-wrap justify-center gap-2 md:gap-4 mb-6">
+                    <!-- Buttons will be populated by JavaScript -->
+                </div>
+                <div class="relative h-80 md:h-96 mb-6">
+                    <canvas id="comparisonChart"></canvas>
+                </div>
+                <div id="analysis-box" class="p-4 bg-slate-50 rounded-lg border border-slate-200 min-h-[120px] transition-all duration-300">
+                    <h3 id="analysis-title" class="font-bold text-lg mb-2 text-blue-700"></h3>
+                    <div id="analysis-content"></div>
+                </div>
+                <p class="text-center text-xs text-gray-400 mt-2">* เลื่อนเมาส์ไปบนกราฟเพื่อดูบทวิเคราะห์ย่อยรายเดือน</p>
+            </div>
+        </div>
+    </div>
+
+<script>
+    
+    
+    // นำลิงก์ .csv ที่ได้จากการแชร์ไฟล์ Excel/Google Sheets มาวาง
+    
+    const dataSourceUrl = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vRIcPuRFcVa1AfKFTcfY5TA_CzSg-fw0wUvmt_AwJhVdRx23cB3TNcefnuQ5Ee1P-tE1Ie2X7GO-ael/pub?gid=0&single=true&output=csv'; // <--- ใส่ลิงก์ที่นี่
+
+    // Global variables and elements
+    const loadingState = document.getElementById('loading-state');
+    const errorState = document.getElementById('error-state');
+    const dashboardContent = document.getElementById('dashboard-content');
+    const chartSelector = document.getElementById('chart-selector');
+    const ctx = document.getElementById('comparisonChart').getContext('2d');
+    const analysisTitleEl = document.getElementById('analysis-title');
+    const analysisContentEl = document.getElementById('analysis-content');
+    const dataStatusEl = document.getElementById('data-status');
+    
+    let comparisonChart;
+    let energyData = {};
+    let analysisText = {};
+    let currentChartKey = '';
+    let defaultAnalysisHTML = '';
+    const monthLabels = ["ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."];
+
+    // --- Helper Functions ---
+    function formatChange(change) {
+        if (isNaN(change) || !isFinite(change)) return '<span>ไม่มีข้อมูล</span>';
+        const color = change < 0 ? 'text-green-600' : 'text-red-600';
+        const text = change < 0 ? 'ลดลง' : 'เพิ่มขึ้น';
+        return `<span class="font-bold ${color}">${text} ${Math.abs(change).toFixed(2)}%</span>`;
+    }
+
+    // --- Data Processing Function for Wide Format ---
+    async function fetchDataAndProcess() {
+        const response = await fetch(dataSourceUrl);
+        if (!response.ok) throw new Error('Network response was not ok.');
+        const csvText = await response.text();
+        
+        const lines = csvText.trim().split(/\r?\n/);
+        const headers = lines[0].split(',').map(h => h.trim());
+        const categoryHeaders = headers.slice(2); // Get all headers after Year and Month
+
+        const data = {};
+        categoryHeaders.forEach(cat => data[cat] = {});
+
+        for (let i = 1; i < lines.length; i++) {
+            const values = lines[i].split(',');
+            const year = values[0].trim();
+            const monthIndex = parseInt(values[1].trim(), 10) - 1;
+
+            categoryHeaders.forEach((cat, catIndex) => {
+                if (!data[cat][year]) {
+                    data[cat][year] = Array(12).fill(null);
+                }
+                const value = parseFloat(values[catIndex + 2].trim());
+                if (!isNaN(value)) {
+                    data[cat][year][monthIndex] = value;
+                }
+            });
+        }
+        return data;
+    }
+
+    // --- Chart and UI Update Functions ---
+    function updateDashboard(chartKey) {
+        currentChartKey = chartKey;
+        const chartData = energyData[chartKey];
+        const analysisInfo = analysisText[chartKey];
+        
+        const years = Object.keys(chartData).sort();
+        const lastYearData = chartData[years[0]] || Array(12).fill(null);
+        const currentYearData = chartData[years[1]] || Array(12).fill(null);
+
+        const validMonths = currentYearData.filter(d => d !== null).length;
+        
+        const totalLastYear = lastYearData.slice(0, validMonths).reduce((a, b) => a + (b || 0), 0);
+        const totalCurrentYear = currentYearData.slice(0, validMonths).reduce((a, b) => a + (b || 0), 0);
+        
+        const percentageChange = totalLastYear === 0 ? 0 : ((totalCurrentYear - totalLastYear) / totalLastYear) * 100;
+        
+        analysisTitleEl.textContent = analysisInfo.title;
+        defaultAnalysisHTML = `ภาพรวมการใช้พลังงานในช่วง ${validMonths} เดือนแรก ${formatChange(percentageChange)} เมื่อเทียบกับช่วงเวลาเดียวกันของปีก่อนหน้า`;
+        analysisContentEl.innerHTML = defaultAnalysisHTML;
+
+        if (comparisonChart) comparisonChart.destroy();
+
+        comparisonChart = new Chart(ctx, {
+            type: 'line',
+            data: {
+                labels: monthLabels,
+                datasets: [
+                    { label: `ปี ${years[0]}`, data: lastYearData, borderColor: 'rgba(156, 163, 175, 1)', tension: 0.3 },
+                    { label: `ปี ${years[1]}`, data: currentYearData, borderColor: 'rgba(37, 99, 235, 1)', tension: 0.3, spanGaps: false }
+                ]
+            },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                scales: { y: { beginAtZero: true, title: { display: true, text: 'การใช้พลังงาน (kWh)' } } },
+                plugins: { legend: { position: 'top' }, tooltip: { mode: 'index', intersect: false } },
+                onHover: (event, chartElement) => {
+                    if (chartElement.length > 0) {
+                        const monthIndex = chartElement[0].index;
+                        const yoyChange = ((currentYearData[monthIndex] - lastYearData[monthIndex]) / lastYearData[monthIndex]) * 100;
+                        let momChange = NaN;
+                        if (monthIndex > 0 && currentYearData[monthIndex - 1] !== null) {
+                            momChange = ((currentYearData[monthIndex] - currentYearData[monthIndex - 1]) / currentYearData[monthIndex - 1]) * 100;
+                        }
+                        analysisTitleEl.textContent = `${analysisInfo.title} (เดือน${monthLabels[monthIndex]})`;
+                        analysisContentEl.innerHTML = `<ul class="list-disc list-inside space-y-1"><li>เทียบกับเดือนเดียวกันปีที่แล้ว: ${formatChange(yoyChange)}</li><li>เทียบกับเดือนก่อนหน้า: ${formatChange(momChange)}</li></ul>`;
+                    } else {
+                        analysisTitleEl.textContent = analysisInfo.title;
+                        analysisContentEl.innerHTML = defaultAnalysisHTML;
+                    }
+                }
+            }
+        });
+    }
+    
+    function setupDashboard() {
+        const categories = Object.keys(energyData);
+        chartSelector.innerHTML = '';
+        categories.forEach(cat => {
+            analysisText[cat] = { title: `บทวิเคราะห์: ${cat}` };
+            const button = document.createElement('button');
+            button.className = 'btn-toggle px-4 py-2 rounded-full font-semibold text-sm md:text-base';
+            button.dataset.chart = cat;
+            button.textContent = cat.replace('EE-Lighting', 'Lighting'); // Clean up name for display
+            chartSelector.appendChild(button);
+        });
+
+        const buttons = document.querySelectorAll('.btn-toggle');
+        buttons.forEach(button => {
+            button.addEventListener('click', () => {
+                buttons.forEach(btn => btn.classList.remove('active'));
+                button.classList.add('active');
+                updateDashboard(button.dataset.chart);
+            });
+        });
+
+        if (buttons.length > 0) {
+            buttons[0].classList.add('active');
+            updateDashboard(buttons[0].dataset.chart);
+        }
+        
+        loadingState.classList.add('hidden');
+        dashboardContent.classList.remove('hidden');
+    }
+
+    // --- Main Execution ---
+    window.addEventListener('DOMContentLoaded', async () => {
+        try {
+            if (!dataSourceUrl || dataSourceUrl.includes('YOUR_ONEDRIVE_CSV_LINK_GOES_HERE')) {
+                throw new Error("Data source URL is not configured.");
+            }
+            energyData = await fetchDataAndProcess();
+            dataStatusEl.innerHTML = 'ข้อมูลล่าสุดจากไฟล์ข้อมูลกลาง <span class="text-green-600">(Live)</span>';
+        } catch (error) {
+            console.warn(`${error.message} Falling back to local dummy data.`);
+            // This is the fallback logic for testing
+            const dummyCsvText = `Year,Month,Total,Tenant,Common Area,AC,EE-Lighting\n2024,1,464413,110289,354124,202221,91471\n2024,2,473945,124684,349261,199557,90998\n2024,3,494318,134462,359856,211135,88848\n2024,4,459099,126773,332326,205087,77039\n2024,5,489926,141612,348314,214257,81066\n2024,6,475682,146506,329112,189000,84825\n2024,7,460835,139519,321316,182214,86297\n2024,8,541485,155967,385518,233606,94100\n2024,9,516989,153840,363149,212550,93866\n2024,10,501732,147872,353860,201482,96364\n2024,11,478628,141223,337405,193912,92020\n2024,12,459825,134967,324858,177528,94847\n2025,1,438551,128850,309701,167070,86268\n2025,2,433185,129559,303626,169224,78471\n2025,3,502186,148700,353486,197416,90182\n2025,4,521972,142502,379470,226492,96449\n2025,5,551902,144367,407265,239885,100614`;
+            // Manually parse the dummy data string
+            const lines = dummyCsvText.trim().split(/\r?\n/);
+            const headers = lines[0].split(',').map(h => h.trim());
+            const categoryHeaders = headers.slice(2);
+            const data = {};
+            categoryHeaders.forEach(cat => data[cat] = {});
+            for (let i = 1; i < lines.length; i++) {
+                const values = lines[i].split(',');
+                const year = values[0].trim();
+                const monthIndex = parseInt(values[1].trim(), 10) - 1;
+                categoryHeaders.forEach((cat, catIndex) => {
+                    if (!data[cat][year]) data[cat][year] = Array(12).fill(null);
+                    const value = parseFloat(values[catIndex + 2].trim());
+                    if (!isNaN(value)) data[cat][year][monthIndex] = value;
+                });
+            }
+            energyData = data;
+            dataStatusEl.innerHTML = 'สถานะ: <span class="font-semibold text-orange-500">ใช้ข้อมูลจำลอง (กรุณาใส่ลิงก์)</span>';
+        } finally {
+            setupDashboard();
+        }
+    });
+</script>
+
+</body>
+</html>
